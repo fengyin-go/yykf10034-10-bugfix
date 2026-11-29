@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.store import store
+from app.services import qualification
 
 
 def _update_entry(module: str, entry_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
@@ -201,22 +202,30 @@ def on_protest_verdict_changed(protest_entry: dict[str, Any]) -> list[str]:
 # 逻辑：队伍报到确认后，将对应队伍的审核状态更新为"资格通过"。
 # ─────────────────────────────────────────────
 def on_team_checkin_confirmed(checkin_entry: dict[str, Any]) -> list[str]:
-    """队伍报到确认 → 更新参赛队伍的签到状态。"""
+    """队伍报到确认 → 更新参赛队伍的签到状态（同赛事、同队伍，找不到就跳过）。"""
     logs: list[str] = []
     team_name = str(checkin_entry.get("队伍名称", ""))
+    event_name = str(checkin_entry.get("关联赛事", ""))
+    if not team_name.strip():
+        return ["[team_checkin→team] 报到单缺少队伍名称，未更新任何队伍"]
 
-    teams = store.rows("team")
+    errors: list[str] = []
+    teams = qualification.find_teams(team_name, event_name)
+    if not teams and event_name.strip():
+        errors.append(
+            f"[team_checkin→team] 未找到赛事「{event_name}」队伍「{team_name}」的参赛记录，"
+            "未更新任何队伍"
+        )
     for team in teams:
-        if team_name.casefold() in str(team.get("队伍名称", "")).casefold():
-            old_status = team.get("审核状态", "")
-            team["审核状态"] = "资格通过"
-            team["status"] = "资格通过"
-            team["pending"] = False
-            logs.append(
-                f"[team_checkin→team] 队伍「{team_name}」审核状态从「{old_status}」更新为「资格通过」"
-            )
+        old_status = qualification.team_status(team)
+        team["审核状态"] = "资格通过"
+        team["status"] = "资格通过"
+        team["pending"] = False
+        logs.append(
+            f"[team_checkin→team] 队伍「{team_name}」审核状态从「{old_status}」更新为「资格通过」"
+        )
     if not logs:
-        logs.append(f"[team_checkin→team] 未找到队伍「{team_name}」的参赛记录")
+        logs.extend(errors or [f"[team_checkin→team] 未找到队伍「{team_name}」的参赛记录"])
     return logs
 
 

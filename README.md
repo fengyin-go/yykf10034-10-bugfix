@@ -11,7 +11,7 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/data/modules.ts              20 个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
@@ -68,7 +68,8 @@ npm run dev
 | 安保管理 | `security` | 安保单 | 安保区域、安保人员、执勤时段 |
 | 票务管理 | `ticket` | 票务单 | 关联场地、票种类型、发行数量 |
 | 赞助商管理 | `sponsor` | 赞助单 | 赞助商名称、赞助金额、赞助形式 |
-| 队伍报到 | `team_checkin` | 报到单 | 队伍名称、报到日期、报到人员 |
+| 队伍报到 | `team_checkin` | 报到单 | 队伍名称、关联赛事、报到日期、报到人员 |
+| 队伍注册 | `team_registration` | 注册单 | 赛事、队伍名称、领队、跳过原因 |
 | 证书制作 | `certificate` | 证书单 | 获奖队伍、证书类型、颁发日期 |
 
 ## 约定
@@ -77,3 +78,7 @@ npm run dev
 - 后端各业务模块位于 `backend/app/services/`，业务字段及动作由各服务声明。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 队伍注册按「赛事 + 队伍」办理：审核入口只找同一赛事、同一队伍的待审核报名资格；
+  当次找不到时登记跳过回执，不会顺带确认其他队伍的报到单。
+- 队伍报到确认前必须用本队同一赛事的报名资格结果判定，跨赛事报到会被拦下。
+- 注册单补交报名使用请求号幂等；已出跳过回执的注册单不能被补录拉回当次，需另开办理。

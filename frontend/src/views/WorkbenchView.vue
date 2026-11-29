@@ -41,6 +41,7 @@
       <thead>
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-if="isTeamCheckin">报名资格</th>
           <th>当前状态</th>
           <th>可执行动作</th>
         </tr>
@@ -48,6 +49,12 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-if="isTeamCheckin" class="qualification-cell" :data-testid="`qualification-${row.id}`">
+            <span v-if="qualificationFor(row.id).label" :class="qualificationFor(row.id).qualified ? 'qualification-ok' : 'qualification-block'">
+              {{ qualificationFor(row.id).label }}
+            </span>
+            <small>{{ qualificationFor(row.id).message }}</small>
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -56,6 +63,8 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
+              :disabled="isConfirmBlocked(row.id, action)"
+              :title="isConfirmBlocked(row.id, action) ? qualificationFor(row.id).message : ''"
               @click="runAction(action, row)"
             >
               {{ action }}
@@ -63,7 +72,7 @@
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + (isTeamCheckin ? 3 : 2)" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -111,6 +120,10 @@
     <details v-if="crossModules && Object.keys(crossModules).length > 0" class="cross-panel" data-testid="dataflow-panel">
       <summary>数据流编排</summary>
       <div class="flow-bar">
+        <label class="flow-identity">
+          <span>队伍注册身份（赛事 / 队伍）</span>
+          <input v-model="flowParams" data-testid="flow-params" placeholder="例如：秋赛 甲队，留空则只给提示" />
+        </label>
         <button
           v-for="flow in availableFlows"
           :key="flow.name"
@@ -139,10 +152,54 @@ import {
   fetchCrossModuleSnapshot,
   executeDataFlow,
 } from '@/api/backend-service'
+import { fetchCheckinQualification } from '@/api/registration'
 import type { EntryRow } from '@/data/types'
+
+type QualificationState = {
+  qualified: boolean
+  label: string
+  message: string
+}
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isTeamCheckin = computed(() => meta.key === 'team_checkin')
+const qualifications = ref<Record<number, QualificationState>>({})
+
+function qualificationFor(id: number): QualificationState {
+  return qualifications.value[id] ?? { qualified: false, label: '', message: '' }
+}
+
+function isConfirmBlocked(id: number, action: string): boolean {
+  if (meta.key !== 'team_checkin' || action !== '确认报到') return false
+  const state = qualifications.value[id]
+  return Boolean(state) && !state.qualified
+}
+
+async function loadQualifications(entries: EntryRow[]) {
+  if (!isTeamCheckin.value) return
+  const next: Record<number, QualificationState> = {}
+  await Promise.all(
+    entries.map(async (row) => {
+      try {
+        const result = await fetchCheckinQualification(Number(row.id))
+        next[Number(row.id)] = {
+          qualified: Boolean(result.qualified),
+          label: result.label || '待核对',
+          message: result.message || '',
+        }
+      } catch {
+        next[Number(row.id)] = {
+          qualified: false,
+          label: '待核对',
+          message: '报名资格查询失败，确认报到前请重试',
+        }
+      }
+    }),
+  )
+  qualifications.value = next
+}
+
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
@@ -218,6 +275,7 @@ async function reload() {
     const payload = await listEntries(meta.key, filters.value)
     rows.value = payload.items
     total.value = payload.total
+    await loadQualifications(payload.items)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
@@ -230,6 +288,7 @@ const crossLinks = ref<Array<{ from: string; to: string; description: string; co
 const crossModules = ref<Record<string, { total: number; abnormal: number }>>({})
 const executingFlow = ref<string | null>(null)
 const flowResult = ref('')
+const flowParams = ref('')
 const availableFlows = [
   { name: 'score_to_ranking_sync', desc: '成绩排名同步' },
   { name: 'handle_protest_full', desc: '申诉处理流程' },
@@ -254,8 +313,10 @@ async function runDataFlow(flowName: string) {
   executingFlow.value = flowName
   flowResult.value = ''
   try {
-    const result = await executeDataFlow(flowName)
-    flowResult.value = `数据流「${flowName}」执行完成：${JSON.stringify(result.result?.summary || result.result)}`
+    const params = flowName === 'team_registration' ? flowParams.value.trim() : null
+    const result = await executeDataFlow(flowName, params)
+    const summary = result.result?.summary || result.result
+    flowResult.value = `数据流「${flowName}」执行完成：${JSON.stringify(summary)}`
     await reload()
     await loadCrossModule()
   } catch (err) {

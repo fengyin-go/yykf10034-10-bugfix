@@ -21,6 +21,7 @@ from app.services.security import SecurityService
 from app.services.ticket import TicketService
 from app.services.sponsor import SponsorService
 from app.services.team_checkin import TeamCheckinService
+from app.services.team_registration import TeamRegistrationService
 from app.services.certificate import CertificateService
 
 SERVICES: dict[str, BaseModuleService] = {
@@ -43,6 +44,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "ticket": TicketService(),
     "sponsor": SponsorService(),
     "team_checkin": TeamCheckinService(),
+    "team_registration": TeamRegistrationService(),
     "certificate": CertificateService(),
 }
 

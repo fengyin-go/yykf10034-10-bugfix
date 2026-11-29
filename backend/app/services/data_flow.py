@@ -170,71 +170,203 @@ def flow_handle_protest_full(params: str | None = None) -> dict[str, Any]:
 # 场景：队伍报名 → 审核资格 → 报到确认 → 同步参赛状态
 # 步骤：审核资格 → 报到确认 → 同步队伍状态 → 创建排名记录
 # ═══════════════════════════════════════════════════════════════
+def _registration_identity(params: str | None) -> dict[str, str]:
+    """解析队伍注册参数：支持 JSON、key=value; 和「赛事 队伍」三种写法。"""
+    identity = {"event": "", "team_name": "", "order_id": "", "request_id": ""}
+    raw = str(params or "").strip()
+    if not raw:
+        return identity
+
+    def apply(key: str, value: Any) -> None:
+        key = str(key).strip()
+        value = str(value).strip()
+        if key in {"赛事", "关联赛事", "event"}:
+            identity["event"] = value
+        elif key in {"队伍", "队伍名称", "team", "team_name"}:
+            identity["team_name"] = value
+        elif key in {"注册单", "注册单号", "order", "order_id"}:
+            identity["order_id"] = value
+        elif key in {"报名请求号", "请求号", "request", "request_id"}:
+            identity["request_id"] = value
+
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            values = payload.get("values") if isinstance(payload.get("values"), dict) else payload
+            for key, value in values.items():
+                apply(key, value)
+            return identity
+
+    if "=" in raw or ":" in raw:
+        for part in raw.replace(":", ";").replace(",", ";").split(";"):
+            if not part.strip():
+                continue
+            key, _, value = part.partition("=")
+            apply(key, value)
+    else:
+        parts = raw.split()
+        if len(parts) >= 2:
+            identity["event"], identity["team_name"] = parts[0], parts[1]
+        elif len(parts) == 1:
+            identity["team_name"] = parts[0]
+    return identity
+
+
 def flow_team_registration(params: str | None = None) -> dict[str, Any]:
-    """队伍注册全流程：审核资格 + 报到确认 → 同步队伍状态 + 创建排名。"""
+    """队伍注册全流程：审核资格 + 报到确认 → 同步队伍状态。
+
+    入口必须给出队伍身份（赛事 + 队伍或注册单号）；找不到当次可供审核的
+    队伍时只登记跳过回执，绝不顺手确认其他队伍的报到单。
+    """
+    from app.services import team_registration
+
     steps: list[dict[str, Any]] = []
-    team_service = service_for("team")
-    checkin_service = service_for("team_checkin")
+    identity = _registration_identity(params)
 
-    if team_service is None or checkin_service is None:
-        return {"error": "team 或 team_checkin 服务未注册", "steps": steps}
+    order: dict[str, Any] | None = None
+    if identity["order_id"]:
+        order = team_registration.find_order(int(identity["order_id"]))
 
-    # Step 1: 查找待审核队伍并审核
-    teams = store.rows("team")
-    target_team = None
-    for t in teams:
-        if t.get("status") == "待审核":
-            target_team = t
-            break
+    if order is None and identity["event"] and identity["team_name"]:
+        order = team_registration.find_open_order(identity["event"], identity["team_name"])
+        if order is None:
+            order, missing = team_registration.create_order({
+                "赛事": identity["event"],
+                "队伍名称": identity["team_name"],
+                "报名请求号": identity["request_id"],
+                "备注说明": "队伍注册数据流自动建单",
+            })
+            if order is None:
+                steps.append({
+                    "step": "受理注册单",
+                    "status": "fail",
+                    "reason": f"缺少必填字段：{'、'.join(missing)}",
+                })
+                return {
+                    "flow": "team_registration",
+                    "description": "队伍注册全流程：审核资格 → 报到确认 → 同步参赛状态",
+                    "steps": steps,
+                    "summary": {
+                        "order_id": None,
+                        "team_name": identity["team_name"],
+                        "event": identity["event"],
+                        "team_qualified": False,
+                        "checked_in": False,
+                        "skipped": False,
+                        "can_continue_current": False,
+                    },
+                    "timestamp": _now(),
+                }
 
-    if target_team is None:
-        steps.append({"step": "审核资格", "status": "skipped", "reason": "无待审核队伍"})
-    else:
-        entry, msg = team_service.run_action(int(target_team["id"]), "审核资格")
+    if order is None:
         steps.append({
-            "step": "审核资格",
-            "status": "ok" if entry else "fail",
-            "entry_id": target_team["id"],
-            "team_name": str(target_team.get("队伍名称", "")),
-            "message": msg,
+            "step": "审核入口",
+            "status": "skipped",
+            "reason": "未提供队伍身份（赛事 + 队伍或注册单号）",
+            "hint": "请按「赛事=…;队伍=…」或「order_id=…」重新办理",
         })
-
-    # Step 2: 查找关联报到单并确认报到
-    team_name = str(target_team.get("队伍名称", "")) if target_team else ""
-    checkins = store.rows("team_checkin")
-    target_checkin = None
-    for c in checkins:
-        if team_name.casefold() in str(c.get("队伍名称", "")).casefold():
-            target_checkin = c
-            break
-
-    if target_checkin is None:
-        steps.append({"step": "确认报到", "status": "skipped", "reason": f"队伍「{team_name}」无报出单"})
-    else:
-        entry, msg = checkin_service.run_action(int(target_checkin["id"]), "确认报到")
         steps.append({
             "step": "确认报到",
-            "status": "ok" if entry else "fail",
-            "entry_id": target_checkin["id"],
-            "message": msg,
+            "status": "skipped",
+            "reason": "没有队伍身份，未审核任何队伍、未确认任何报到单，也未登记跳过回执",
         })
+        return {
+            "flow": "team_registration",
+            "description": "队伍注册全流程：审核资格 → 报到确认 → 同步参赛状态",
+            "steps": steps,
+            "summary": {
+                "order_id": None,
+                "team_name": "",
+                "event": "",
+                "team_qualified": False,
+                "checked_in": False,
+                "skipped": False,
+                "can_continue_current": False,
+                "need_team_identity": True,
+            },
+            "timestamp": _now(),
+        }
 
-    # Step 3: 检查队伍状态更新
-    updated_team = store.find("team", int(target_team["id"])) if target_team else None
-    if updated_team:
+    event, team_name = team_registration.order_scope(order)
+    steps.append({
+        "step": "受理注册单",
+        "status": "ok",
+        "order_id": order.get("id"),
+        "event": event,
+        "team_name": team_name,
+    })
+
+    view, message = team_registration.process_order(
+        int(order["id"]), identity["request_id"] or None)
+    view = view or {}
+
+    if view.get("skip_receipt"):
         steps.append({
-            "step": "验证队伍状态",
-            "status": "ok",
-            "team_status": str(updated_team.get("审核状态", "")),
+            "step": "审核资格",
+            "status": "skipped",
+            "reason": view.get("skip_reason"),
+            "team_name": team_name,
+            "event": event,
+            "receipt": view.get("skip_receipt"),
+        })
+        steps.append({
+            "step": "确认报到",
+            "status": "skipped",
+            "reason": "当次没有可供审核的队伍，未确认任何报到单（包括其他队伍）",
+        })
+    else:
+        audited_ids = view.get("audited_team_ids") or []
+        runs = view.get("runs") or []
+        latest = runs[-1] if runs else {}
+        if audited_ids:
+            reason = "已审核报名资格"
+        elif latest.get("skip_reason"):
+            reason = latest["skip_reason"]
+        elif view.get("status") == "已完成":
+            reason = ""
+        else:
+            reason = latest.get("note") or "已有资格通过的报名记录，本轮无需重复审核"
+        steps.append({
+            "step": "审核资格",
+            "status": "ok" if audited_ids else "skipped",
+            "audited_team_ids": audited_ids,
+            "team_name": team_name,
+            "event": event,
+            "reason": reason,
+        })
+        steps.append({
+            "step": "确认报到",
+            "status": "ok" if latest.get("checkin_confirmed") else "skipped",
+            "checkin_ids": latest.get("checkin_ids") or [],
+            "reason": latest.get("note") or latest.get("checkin_error") or "",
         })
 
+    updated_team = store.find("team", int(view.get("audited_team_ids")[0])) if view.get("audited_team_ids") else None
+    runs = view.get("runs") or []
+    latest = runs[-1] if runs else {}
+    checked_in = bool(latest.get("checkin_confirmed"))
     return {
         "flow": "team_registration",
         "description": "队伍注册全流程：审核资格 → 报到确认 → 同步参赛状态",
         "steps": steps,
         "summary": {
-            "team_qualified": updated_team is not None,
-            "checked_in": target_checkin is not None,
+            "order_id": view.get("id"),
+            "team_name": team_name,
+            "event": event,
+            "team_qualified": bool(view.get("audited_team_ids")),
+            "team_id": updated_team.get("id") if updated_team else None,
+            "team_status": str(updated_team.get("status", "")) if updated_team else "",
+            "checked_in": checked_in,
+            "checkin_id": latest.get("checkin_id"),
+            "skipped": bool(view.get("skip_receipt")),
+            "skip_reason": view.get("skip_reason", ""),
+            "skip_receipt": view.get("skip_receipt"),
+            "can_continue_current": bool(view.get("can_continue_current")),
+            "need_new_order": bool(view.get("need_new_order")),
+            "message": message,
         },
         "timestamp": _now(),
     }

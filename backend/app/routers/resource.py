@@ -73,6 +73,114 @@ def export_entries(
     )
 
 
+@router.get("/_cross/snapshot")
+def cross_module_snapshot() -> dict[str, object]:
+    """跨模块联动快照：返回所有模块间联动的当前状态。"""
+    from app.services.cross_module import cross_module_snapshot as get_snapshot
+    return get_snapshot()
+
+
+@router.post("/_cross/dataflow")
+def execute_data_flow(payload: ActionPayload) -> dict[str, object]:
+    """执行跨模块数据流编排。payload.action 为数据流名称，payload.remark 为参数。"""
+    from app.services.data_flow import execute_flow
+    result = execute_flow(payload.action, payload.remark)
+    return {"ok": True, "flow": payload.action, "result": result}
+
+@router.get("/team_checkin/qualification")
+def checkin_qualification(
+    event: str = Query(default=""),
+    team_name: str = Query(default=""),
+    entry_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """报到单资格核对：用本队同一赛事的报名资格结果决定能否确认这张单。"""
+    from app.services.qualification import evaluate_checkin_qualification, qualification_for
+
+    if entry_id is not None:
+        service = require_service("team_checkin")
+        checkin = service.get_entry(entry_id)
+        if checkin is None:
+            return {"ok": False, "qualified": False, "message": f"报到单 {entry_id} 不存在或已归档"}
+        decision = evaluate_checkin_qualification(checkin)
+    else:
+        decision = qualification_for(team_name, event)
+    return {"ok": True, **decision}
+
+
+@router.get("/team_registration/qualification")
+def registration_qualification(
+    event: str = Query(default=""),
+    team_name: str = Query(default=""),
+    order_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """注册资格查询：只读，不审核、不确认报到、不登记跳过回执。"""
+    from app.services import team_registration
+
+    order = team_registration.find_order(order_id) if order_id is not None else None
+    if order is None and event and team_name:
+        order = team_registration.find_open_order(event, team_name)
+        if order is None:
+            order = team_registration.latest_order_raw(event, team_name)
+    open_order = team_registration.find_open_order(event, team_name) if event and team_name else None
+    if order is None:
+        return {
+            "ok": False,
+            "message": "未找到对应的注册单，请先登记注册单或给出赛事和队伍",
+            "event": event,
+            "team_name": team_name,
+            "order_id": None,
+            "pending_team_ids": [],
+            "passed_team_ids": [],
+            "can_continue_current": False,
+            "need_new_order": False,
+            "skip_receipt": None,
+        }
+    preview = team_registration.qualification_preview(order)
+    if open_order is not None:
+        # 资格查询看到的是当期可继续的注册单，不能让旧单的跳过回执误导值班员。
+        preview["continuing_order_id"] = open_order.get("id")
+        preview["can_continue_current"] = True
+        preview["need_new_order"] = False
+        if not preview.get("skip_receipt"):
+            preview["skip_receipt"] = None
+    return {"ok": True, **preview}
+
+
+@router.post("/team_registration/{order_id}/supplement")
+def supplement_registration(
+    order_id: int,
+    payload: EntryPayload,
+) -> ActionResult:
+    """补交报名：必须同一赛事、同一队伍；同一请求号幂等。"""
+    from app.services import team_registration
+
+    view, message, _replayed = team_registration.supplement_order(
+        order_id, payload.values, payload.remark)
+    return ActionResult(ok=view is not None, message=message, entry=view)
+
+
+@router.get("/team_registration/lookup")
+def lookup_registration(
+    event: str = Query(default=""),
+    team_name: str = Query(default=""),
+    request_id: str = Query(default=""),
+) -> dict[str, Any]:
+    """值班员核对：这笔补录还能不能在当次继续，还是已记跳过回执需另开办理。"""
+    from app.services import team_registration
+
+    orders = team_registration.lookup_orders(
+        event=event, team_name=team_name, request_id=request_id)
+    latest = orders[-1] if orders else None
+    return {
+        "ok": True,
+        "orders": orders,
+        "total": len(orders),
+        "latest": latest,
+        "can_continue_current": bool(latest and latest.get("can_continue_current")),
+        "need_new_order": bool(latest and latest.get("need_new_order")),
+    }
+
+
 @router.get("/{module}/{entry_id}", response_model=dict)
 def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     service = require_service(module)
@@ -93,21 +201,14 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
+    action = payload.action.strip()
+    if module == "team_registration":
+        from app.services import team_registration
+
+        if action == "补交报名":
+            view, message, _replayed = team_registration.supplement_order(
+                entry_id, {}, payload.remark)
+            return ActionResult(ok=view is not None, message=message, entry=view)
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(entry_id, action)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
-
-
-@router.get("/_cross/snapshot")
-def cross_module_snapshot() -> dict[str, object]:
-    """跨模块联动快照：返回所有模块间联动的当前状态。"""
-    from app.services.cross_module import cross_module_snapshot as get_snapshot
-    return get_snapshot()
-
-
-@router.post("/_cross/dataflow")
-def execute_data_flow(payload: ActionPayload) -> dict[str, object]:
-    """执行跨模块数据流编排。payload.action 为数据流名称，payload.remark 为参数。"""
-    from app.services.data_flow import execute_flow
-    result = execute_flow(payload.action, payload.remark)
-    return {"ok": True, "flow": payload.action, "result": result}
